@@ -10,6 +10,11 @@
 (define-constant err-no-contribution (err u108))
 (define-constant err-invalid-amount (err u109))
 (define-constant err-unauthorized (err u110))
+(define-constant err-milestone-not-found (err u111))
+(define-constant err-milestone-already-completed (err u112))
+(define-constant err-milestone-not-completed (err u113))
+(define-constant err-invalid-milestone-count (err u114))
+(define-constant err-milestone-funds-exceeded (err u115))
 
 (define-data-var campaign-counter uint u0)
 
@@ -37,6 +42,26 @@
   { contributors: (list 1000 principal) }
 )
 
+(define-map campaign-milestones
+  { campaign-id: uint }
+  {
+    milestone-count: uint,
+    completed-milestones: uint,
+    milestone-amounts: (list 10 uint),
+    milestone-descriptions: (list 10 (string-ascii 200)),
+    milestone-completed: (list 10 bool)
+  }
+)
+
+(define-map milestone-withdrawals
+  { campaign-id: uint, milestone-index: uint }
+  { 
+    withdrawn: bool,
+    amount: uint,
+    withdrawal-block: uint
+  }
+)
+
 (define-read-only (get-campaign (campaign-id uint))
   (map-get? campaigns { campaign-id: campaign-id })
 )
@@ -54,6 +79,59 @@
 
 (define-read-only (get-current-campaign-id)
   (var-get campaign-counter)
+)
+
+(define-read-only (get-campaign-milestones (campaign-id uint))
+  (map-get? campaign-milestones { campaign-id: campaign-id })
+)
+
+(define-read-only (get-milestone-withdrawal (campaign-id uint) (milestone-index uint))
+  (map-get? milestone-withdrawals { campaign-id: campaign-id, milestone-index: milestone-index })
+)
+
+(define-read-only (get-available-milestone-funds (campaign-id uint))
+  (match (get-campaign-milestones campaign-id)
+    milestone-data
+      (let
+        (
+          (campaign (unwrap! (get-campaign campaign-id) u0))
+          (completed-count (get completed-milestones milestone-data))
+          (milestone-amounts (get milestone-amounts milestone-data))
+        )
+        (if (> completed-count u0)
+          (get total (fold calculate-available-funds
+            milestone-amounts
+            { completed: completed-count, total: u0, index: u0 }
+          ))
+          u0
+        )
+      )
+    u0
+  )
+)
+
+(define-private (calculate-available-funds 
+  (amount uint) 
+  (accumulator { completed: uint, total: uint, index: uint })
+)
+  (let
+    (
+      (current-index (get index accumulator))
+      (completed-milestones (get completed accumulator))
+    )
+    (if (< current-index completed-milestones)
+      {
+        completed: completed-milestones,
+        total: (+ (get total accumulator) amount),
+        index: (+ current-index u1)
+      }
+      {
+        completed: completed-milestones,
+        total: (get total accumulator),
+        index: (+ current-index u1)
+      }
+    )
+  )
 )
 
 (define-read-only (is-campaign-successful (campaign-id uint))
@@ -120,6 +198,62 @@
     (map-set campaign-contributors
       { campaign-id: campaign-id }
       { contributors: (list) }
+    )
+    
+    (var-set campaign-counter campaign-id)
+    (ok campaign-id)
+  )
+)
+
+(define-public (create-milestone-campaign
+  (title (string-ascii 100))
+  (description (string-ascii 500))
+  (goal uint)
+  (duration uint)
+  (milestone-amounts (list 10 uint))
+  (milestone-descriptions (list 10 (string-ascii 200)))
+)
+  (let
+    (
+      (campaign-id (+ (var-get campaign-counter) u1))
+      (deadline (+ stacks-block-height duration))
+      (milestone-count (len milestone-amounts))
+      (total-milestone-amount (fold + milestone-amounts u0))
+    )
+    (asserts! (> goal u0) err-invalid-amount)
+    (asserts! (> duration u0) err-invalid-amount)
+    (asserts! (and (> milestone-count u0) (<= milestone-count u10)) err-invalid-milestone-count)
+    (asserts! (is-eq goal total-milestone-amount) err-milestone-funds-exceeded)
+    (asserts! (is-eq (len milestone-descriptions) milestone-count) err-invalid-milestone-count)
+    
+    (map-set campaigns
+      { campaign-id: campaign-id }
+      {
+        creator: tx-sender,
+        title: title,
+        description: description,
+        goal: goal,
+        deadline: deadline,
+        raised: u0,
+        withdrawn: false,
+        active: true
+      }
+    )
+    
+    (map-set campaign-contributors
+      { campaign-id: campaign-id }
+      { contributors: (list) }
+    )
+    
+    (map-set campaign-milestones
+      { campaign-id: campaign-id }
+      {
+        milestone-count: milestone-count,
+        completed-milestones: u0,
+        milestone-amounts: milestone-amounts,
+        milestone-descriptions: milestone-descriptions,
+        milestone-completed: (list false false false false false false false false false false)
+      }
     )
     
     (var-set campaign-counter campaign-id)
@@ -296,5 +430,74 @@
         )
       )
     u0
+  )
+)
+
+(define-public (complete-milestone (campaign-id uint) (milestone-index uint))
+  (let
+    (
+      (campaign (unwrap! (get-campaign campaign-id) err-not-found))
+      (milestone-data (unwrap! (get-campaign-milestones campaign-id) err-milestone-not-found))
+      (milestone-count (get milestone-count milestone-data))
+      (completed-milestones (get completed-milestones milestone-data))
+      (milestone-completed-list (get milestone-completed milestone-data))
+    )
+    (asserts! (is-eq tx-sender (get creator campaign)) err-unauthorized)
+    (asserts! (get active campaign) err-campaign-not-active)
+    (asserts! (< milestone-index milestone-count) err-milestone-not-found)
+    (asserts! (is-campaign-successful campaign-id) err-goal-not-reached)
+    (asserts! (is-eq milestone-index completed-milestones) err-milestone-already-completed)
+    
+    (let
+      (
+        (new-completed-count (+ completed-milestones u1))
+      )
+      (map-set campaign-milestones
+        { campaign-id: campaign-id }
+        (merge milestone-data 
+          { 
+            completed-milestones: new-completed-count
+          }
+        )
+      )
+      
+      (ok new-completed-count)
+    )
+  )
+)
+
+(define-public (withdraw-milestone-funds (campaign-id uint) (milestone-index uint))
+  (let
+    (
+      (campaign (unwrap! (get-campaign campaign-id) err-not-found))
+      (milestone-data (unwrap! (get-campaign-milestones campaign-id) err-milestone-not-found))
+      (milestone-count (get milestone-count milestone-data))
+      (milestone-completed-list (get milestone-completed milestone-data))
+      (milestone-amounts (get milestone-amounts milestone-data))
+      (existing-withdrawal (get-milestone-withdrawal campaign-id milestone-index))
+    )
+    (asserts! (is-eq tx-sender (get creator campaign)) err-unauthorized)
+    (asserts! (get active campaign) err-campaign-not-active)
+    (asserts! (< milestone-index milestone-count) err-milestone-not-found)
+    (asserts! (> (get completed-milestones milestone-data) milestone-index) err-milestone-not-completed)
+    (asserts! (is-none existing-withdrawal) err-already-withdrawn)
+    
+    (let
+      (
+        (withdrawal-amount (unwrap! (element-at milestone-amounts milestone-index) err-milestone-not-found))
+      )
+      (try! (as-contract (stx-transfer? withdrawal-amount tx-sender (get creator campaign))))
+      
+      (map-set milestone-withdrawals
+        { campaign-id: campaign-id, milestone-index: milestone-index }
+        {
+          withdrawn: true,
+          amount: withdrawal-amount,
+          withdrawal-block: stacks-block-height
+        }
+      )
+      
+      (ok withdrawal-amount)
+    )
   )
 )
