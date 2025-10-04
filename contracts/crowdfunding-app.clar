@@ -20,6 +20,9 @@
 (define-constant err-reward-sold-out (err u118))
 (define-constant err-invalid-reward-tier (err u119))
 (define-constant err-contribution-too-low (err u120))
+(define-constant err-stretch-goal-not-found (err u121))
+(define-constant err-invalid-stretch-goal (err u122))
+(define-constant err-stretch-goal-exists (err u123))
 
 (define-data-var campaign-counter uint u0)
 
@@ -85,6 +88,26 @@
     claimed: bool,
     claim-block: uint,
     reward-amount: uint
+  }
+)
+
+(define-map campaign-stretch-goals
+  { campaign-id: uint }
+  {
+    stretch-goal-count: uint,
+    stretch-targets: (list 5 uint),
+    stretch-titles: (list 5 (string-ascii 100)),
+    stretch-descriptions: (list 5 (string-ascii 300)),
+    stretch-unlocked: (list 5 bool)
+  }
+)
+
+(define-map stretch-goal-achievements
+  { campaign-id: uint, stretch-index: uint }
+  {
+    unlocked: bool,
+    unlock-block: uint,
+    unlock-amount: uint
   }
 )
 
@@ -179,6 +202,80 @@
         )
       )
     u0
+  )
+)
+
+(define-read-only (get-campaign-stretch-goals (campaign-id uint))
+  (map-get? campaign-stretch-goals { campaign-id: campaign-id })
+)
+
+(define-read-only (get-stretch-goal-achievement (campaign-id uint) (stretch-index uint))
+  (map-get? stretch-goal-achievements { campaign-id: campaign-id, stretch-index: stretch-index })
+)
+
+(define-read-only (get-unlocked-stretch-goals (campaign-id uint))
+  (match (get-campaign-stretch-goals campaign-id)
+    stretch-data
+      (let
+        (
+          (campaign (unwrap! (get-campaign campaign-id) u0))
+          (raised (get raised campaign))
+          (targets (get stretch-targets stretch-data))
+        )
+        (get unlocked-count (fold count-unlocked-goal targets { raised: raised, unlocked-count: u0 }))
+      )
+    u0
+  )
+)
+
+(define-private (count-unlocked-goal
+  (target uint)
+  (accumulator { raised: uint, unlocked-count: uint })
+)
+  (let
+    (
+      (raised (get raised accumulator))
+      (current-count (get unlocked-count accumulator))
+    )
+    (if (and (> target u0) (>= raised target))
+      { raised: raised, unlocked-count: (+ current-count u1) }
+      { raised: raised, unlocked-count: current-count }
+    )
+  )
+)
+
+(define-read-only (get-next-stretch-goal (campaign-id uint))
+  (match (get-campaign-stretch-goals campaign-id)
+    stretch-data
+      (let
+        (
+          (campaign (unwrap! (get-campaign campaign-id) none))
+          (raised (get raised campaign))
+          (targets (get stretch-targets stretch-data))
+        )
+        (get next-goal (fold find-next-goal-fold targets { raised: raised, next-goal: none, index: u0 }))
+      )
+    none
+  )
+)
+
+(define-private (find-next-goal-fold
+  (target uint)
+  (accumulator { raised: uint, next-goal: (optional uint), index: uint })
+)
+  (let
+    (
+      (raised (get raised accumulator))
+      (current-next (get next-goal accumulator))
+      (current-index (get index accumulator))
+    )
+    (if (is-some current-next)
+      { raised: raised, next-goal: current-next, index: (+ current-index u1) }
+      (if (and (> target u0) (> target raised))
+        { raised: raised, next-goal: (some current-index), index: (+ current-index u1) }
+        { raised: raised, next-goal: none, index: (+ current-index u1) }
+      )
+    )
   )
 )
 
@@ -389,6 +486,90 @@
   )
 )
 
+(define-public (set-stretch-goals
+  (campaign-id uint)
+  (stretch-targets (list 5 uint))
+  (stretch-titles (list 5 (string-ascii 100)))
+  (stretch-descriptions (list 5 (string-ascii 300)))
+)
+  (let
+    (
+      (campaign (unwrap! (get-campaign campaign-id) err-not-found))
+      (stretch-count (len stretch-targets))
+      (base-goal (get goal campaign))
+      (existing-stretch (get-campaign-stretch-goals campaign-id))
+    )
+    (asserts! (is-eq tx-sender (get creator campaign)) err-unauthorized)
+    (asserts! (get active campaign) err-campaign-not-active)
+    (asserts! (is-none existing-stretch) err-stretch-goal-exists)
+    (asserts! (and (> stretch-count u0) (<= stretch-count u5)) err-invalid-stretch-goal)
+    (asserts! (is-eq (len stretch-titles) stretch-count) err-invalid-stretch-goal)
+    (asserts! (is-eq (len stretch-descriptions) stretch-count) err-invalid-stretch-goal)
+    
+    (let
+      (
+        (first-target (unwrap! (element-at stretch-targets u0) err-invalid-stretch-goal))
+      )
+      (asserts! (> first-target base-goal) err-invalid-stretch-goal)
+      
+      (map-set campaign-stretch-goals
+        { campaign-id: campaign-id }
+        {
+          stretch-goal-count: stretch-count,
+          stretch-targets: stretch-targets,
+          stretch-titles: stretch-titles,
+          stretch-descriptions: stretch-descriptions,
+          stretch-unlocked: (list false false false false false)
+        }
+      )
+      
+      (ok true)
+    )
+  )
+)
+
+(define-private (check-and-unlock-stretch-goals (campaign-id uint) (raised-amount uint))
+  (match (get-campaign-stretch-goals campaign-id)
+    stretch-data
+      (let
+        (
+          (targets (get stretch-targets stretch-data))
+          (result (fold unlock-goal-fold targets { campaign-id: campaign-id, raised: raised-amount, index: u0 }))
+        )
+        (ok u0)
+      )
+    (ok u0)
+  )
+)
+
+(define-private (unlock-goal-fold
+  (target uint)
+  (accumulator { campaign-id: uint, raised: uint, index: uint })
+)
+  (let
+    (
+      (campaign-id (get campaign-id accumulator))
+      (raised-amount (get raised accumulator))
+      (current-index (get index accumulator))
+      (existing-achievement (get-stretch-goal-achievement campaign-id current-index))
+    )
+    (begin
+      (if (and (> target u0) (>= raised-amount target) (is-none existing-achievement))
+        (map-set stretch-goal-achievements
+          { campaign-id: campaign-id, stretch-index: current-index }
+          {
+            unlocked: true,
+            unlock-block: stacks-block-height,
+            unlock-amount: raised-amount
+          }
+        )
+        false
+      )
+      { campaign-id: campaign-id, raised: raised-amount, index: (+ current-index u1) }
+    )
+  )
+)
+
 (define-public (contribute (campaign-id uint) (amount uint))
   (let
     (
@@ -418,12 +599,19 @@
       true
     )
     
-    (map-set campaigns
-      { campaign-id: campaign-id }
-      (merge campaign { raised: (+ (get raised campaign) amount) })
+    (let
+      (
+        (new-raised (+ (get raised campaign) amount))
+      )
+      (map-set campaigns
+        { campaign-id: campaign-id }
+        (merge campaign { raised: new-raised })
+      )
+      
+      (unwrap-panic (check-and-unlock-stretch-goals campaign-id new-raised))
+      
+      (ok true)
     )
-    
-    (ok true)
   )
 )
 
