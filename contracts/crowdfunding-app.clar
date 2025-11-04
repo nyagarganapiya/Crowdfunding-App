@@ -1,4 +1,21 @@
 (define-constant contract-owner tx-sender)
+(define-data-var paused bool false)
+
+(define-read-only (get-owner)
+  contract-owner)
+
+(define-read-only (is-paused)
+  (var-get paused))
+
+(define-public (set-paused (new bool))
+  (if (is-eq tx-sender contract-owner)
+      (begin (var-set paused new) (ok true))
+      (err u100)))
+
+(define-public (require-active)
+  (if (not (var-get paused))
+      (ok true)
+      (err u200)))
 (define-constant err-owner-only (err u100))
 (define-constant err-not-found (err u101))
 (define-constant err-insufficient-funds (err u102))
